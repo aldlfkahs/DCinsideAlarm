@@ -39,16 +39,11 @@ import sys
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
-import asyncio
-import websockets
-import requests
-import cloudscraper
+from arca_browser import ChannelBrowser, BrowserClosed, ChannelError
 import time
 import logging
-import threading
 import webbrowser
 from bs4 import BeautifulSoup
-import platform
 try:
     import zroya
 except ImportError:
@@ -58,13 +53,8 @@ import yaml
 import smtplib
 import cerberus
 from email.message import EmailMessage
-import selenium
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
 
-version = '1.10.1'
+version = '1.11.0'
 
 class get_default_logger(object):
     def __new__(cls):
@@ -94,8 +84,7 @@ class get_validator(object):
                 'notify_type': {'type': 'dict', 'schema': {'Desktop': {'type': 'boolean'}, 'Mobile': {'type': 'boolean'}}},
                 'email': {'type': 'string'},
                 'passwd': {'type': 'string'},
-                'arcaid': {'type': 'string'},
-                'arcapasswd': {'type': 'string'}
+                'guest': {'type': 'boolean', 'required': False}
             }
             cls.instance = cerberus.Validator(schema, require_all=True)
         return cls.instance
@@ -112,57 +101,9 @@ class get_default_config(object):
             default_config['notify_type'] = {'Desktop': True, 'Mobile': False}
             default_config['email'] = ''
             default_config['passwd'] = ''
-            default_config['arcaid'] = ''
-            default_config['arcapasswd'] = ''
+            default_config['guest'] = False
             cls.instance = default_config
         return cls.instance
-
-class get_session(object):
-    @classmethod
-    def create_new(cls):
-        browsers = ['chrome', 'firefox']
-        platforms = ['linux', 'windows', 'darwin']
-        current_platform = platform.system().lower()
-        if current_platform in platforms:
-            platforms.insert(0, platforms.pop(platforms.index(current_platform)))
-        for p in platforms:
-            for b in browsers:
-                scraper = cloudscraper.create_scraper(browser={'browser': b, 'platform': p, 'mobile': False})
-                try:
-                    status_code = scraper.get('https://arca.live/', timeout=5).status_code
-                except cloudscraper.exceptions.CloudflareChallengeError:
-                    pass
-                else:
-                    cls.instance = scraper
-                    return cls()
-        cls.instance = cloudscraper.create_scraper(browser={'custom': 'Mozilla/5.0'})
-        return cls()
-    def __new__(cls):
-        if not hasattr(cls, 'instance'):
-            cls.create_new()
-        return cls.instance
-
-# url로 요청을 보내는 함수
-def get_html(url, session, bot_account: dict = None):
-    try:
-        resp = session.get(url, timeout=5)
-    except requests.exceptions.RequestException as e:
-        return e
-    except cloudscraper.exceptions.CloudflareException as e1:
-        try:
-            session.create_new()
-            Login(session, bot_account)
-            get_default_logger().warning('HTTP 세션을 초기화됨')
-        except (requests.exceptions.RequestException,
-                cloudscraper.exceptions.CloudflareException) as e2:
-            get_default_logger().warning('HTTP 세션을 초기화하지 못했습니다.', exc_info=e2)
-        return e1
-    else:
-        if resp.status_code == 200:
-            return resp.text
-        else:
-            print(resp.text)
-            return requests.exceptions.HTTPError(f'Status Code: {resp.status_code}')
 
 def resource_path(relative_path):
     try:
@@ -229,13 +170,16 @@ def load_config():
         else:
             config_data = list()
             for i in range(len(yaml_data)):
+                if isinstance(yaml_data[i], dict):
+                    yaml_data[i].pop('arcaid', None)
+                    yaml_data[i].pop('arcapasswd', None)
                 if get_validator().validate(yaml_data[i]):
                     if yaml_data[i]['config_name'] == 'default':
                         config_data.insert(0, yaml_data[i])
                     else:
                         config_data.append(yaml_data[i])
                 else:
-                    get_default_logger().warning('검증에 실패한 config를 제외했습니다.', exc_info=ValueError(f'Invalid Config: {yaml_data[i]}'))
+                    get_default_logger().warning('검증에 실패한 config를 제외했습니다.', exc_info=ValueError(f'Invalid Config: {i}'))
             if len(config_data) == 0 or config_data[0]['config_name'] != 'default':
                 config_data.insert(0, get_default_config())
             return config_data
@@ -246,181 +190,54 @@ def save_config(config_data):
     with open('config.yaml', 'w', encoding='utf-8') as yaml_file:
         yaml.safe_dump_all(config_data, yaml_file, indent=2, sort_keys=False, default_flow_style=False, allow_unicode=True)
 
-class WebSocketEventListener(QThread):
-
-    send_event = pyqtSignal()
-
-    def __init__(self, location, parent=None):
-        super().__init__(parent)
-        self.location = location
-        self.logger = get_default_logger()
-        self.flag = True
-
-    def run(self):
-        while self.flag:
-            try:
-                asyncio.run(self.websocket_event_listener())
-            except Exception as e:
-                self.logger.error('웹소켓 통신 중 알 수 없는 오류 발생', exc_info=e)
-                self.send_event.emit()
-                time.sleep(3)
-
-    async def websocket_event_listener(self):
-        while self.flag:
-            try:
-                async with websockets.connect('wss://arca.live/arcalive',
-                                                subprotocols=['arcalive'],
-                                                origin='https://arca.live',
-                                                extra_headers=get_session().headers) as websocket:
-                    try:
-                        self.logger.info('웹소켓 연결 성공')
-                        await websocket.send('hello')
-                        await websocket.send(f'c|{self.location}')
-                        while self.flag:
-                            try:
-                                message = await asyncio.wait_for(websocket.recv(), timeout=1)
-                                if message == 'na':
-                                    self.send_event.emit()
-                                    self.logger.info('새글 이벤트 감지')
-                            except asyncio.TimeoutError:
-                                pass
-                    except (websockets.ConnectionClosed, RuntimeError) as e:
-                        self.logger.warning('웹소켓 연결이 종료되었습니다.', exc_info=e)
-            except (websockets.WebSocketException, asyncio.TimeoutError, OSError) as e:
-                self.logger.warning('웹소켓 연결에 실패했습니다.', exc_info=e)
-            finally:
-                if self.flag:
-                    self.send_event.emit()
-                    await asyncio.sleep(3)
-                    self.logger.info('웹소켓 연결 재시도')
-
-    def stop(self):
-        self.flag = False
-
-
-#캡챠로 인해 사용하기 어려워진 구 로그인함수
-#기기인증 화면을 따올려고 해도, beatifulsoup를 이용하면 제대로 이동이 안되는 문제가 있음.
-'''
-# 로그인 전송 데이터 생성
-def CreateLoginPayloadData(session, url, bot_account: dict = None) -> dict:
-    html = BeautifulSoup(get_html(url, session, bot_account), "html.parser")
-    csrf = html.find("input", {"name": "_csrf"}).attrs.get("value")
-    goto = html.find("input", {"name": "goto"}).attrs.get("value")
-    login_payload = {
-        "username": bot_account.get("ID"),
-        "password": bot_account.get("PW"),
-        "_csrf": csrf,
-        "goto": goto
-    }
-    return login_payload
-
-#로그인 하는 함수
-def Login(session, bot_account):
-    LOGIN_URL = "https://arca.live/u/login"
-    LOGIN_RQ_RESPONSE = session.post(LOGIN_URL, data = CreateLoginPayloadData(session, LOGIN_URL, bot_account))
-    if LOGIN_RQ_RESPONSE.status_code == 200:
-        get_default_logger().info("로그인에 성공하였습니다.")
-        return True
-    else:
-        get_default_logger().critical("로그인에 실패하였습니다.\nrequest response current status code : {LOGIN_RQ_RESPONSE.status_code}")
-        return False
-'''
-#크로미움 사용하는 새 로그인함수
-#TODO: exe화 했을때 작동하는지 확인 안함.
-def Login(session, bot_account):
-    driver = webdriver.Chrome() #크롬 사용
-    driver.get("https://arca.live/u/login")
-    
-    #로그인 화면이 뜰때까지 기다리기
-    WebDriverWait(driver, 60).until(
-        EC.presence_of_element_located((By.ID,'idInput')) and
-        EC.presence_of_element_located((By.ID,'idPassword')) 
-    )
-    try: 
-        #TODO: 1. 여기서 유저가 값기입/버튼 클릭을 못하게 할 필요가 있음
-        #      2. 비밀번호 입력후 캡챠를 입력하시오라는 메시지를 띄우기
-        driver.find_element(By.ID,'idInput').send_keys(bot_account.get("ID"))#자동으로 아이디 기입
-        time.sleep(2)
-        driver.find_element(By.XPATH,'//*[@id="stage-1"]/div[4]/button').click()#버튼 클릭
-        time.sleep(1)
-        driver.find_element(By.ID,'idPassword').send_keys(bot_account.get("PW"))#자동으로 비밀번호 기입
-        time.sleep(2)
-        driver.find_element(By.XPATH,'//*[@id="stage-2"]/div[4]/button').click()#버튼 클릭
-    finally:
-            
-        try:
-            loginSuccess=False
-            WebDriverWait(driver, 120).until(
-                EC.url_to_be("https://arca.live/") or
-                #아카 UI 업데이트 이후 이전기록이 없음 이 페이지로 이동함 
-                EC.url_to_be("https://arca.live/u/null")
-            )
-            try:
-                #TODO: 봇은 아니십니까? 메시지 창을 검증하는 루틴 필요
-                #html 요소로 판단하게 할려고 했는데 잘 안되는것 같음
-                capcha_test=driver.find_elements(By.ID, "hcaptcha-form")#봇캡챠 id 넣을것
-                WebDriverWait(driver, 120).until(
-                    EC.staleness_of((By.ID, "hcaptcha-form"))#봇캡챠
-                )
-            finally:
-                time.sleep(2)
-                for cookie in driver.get_cookies():
-                    c = {cookie['name'] : cookie['value']}
-                    print(c)
-                    session.cookies.update(c)
-                    if cookie['name']=='campaign.session':
-                        loginSuccess=True
-                driver.quit()
-                return loginSuccess
-        except Exception as e:
-            return False
-
-
 class Notification(QThread):
 
+    tray_message = pyqtSignal(str, str, str)
     error = pyqtSignal(str)
     done = pyqtSignal(bool)
 
-    def __init__(self, url, use_desktop, use_mobile, email, passwd, keyword_list, session, bot_account, parent=None):
+    def __init__(self, url, use_desktop, use_mobile, email, passwd, keyword_list, guest, parent=None):
         super().__init__(parent)
         self.url = url
         self.use_desktop = use_desktop
         self.use_mobile = use_mobile
         self.email = email
         self.passwd = passwd
+        self.guest = guest
+        self.browser = None
         self.keyword_list = keyword_list
-        self.session = session
-        self.bot_account = bot_account
         self.logger = get_default_logger()
-        self.event_flag = False
         self.flag = True
-
-        attrs = dict(url=url, use_desktop=use_desktop, use_mobile=use_mobile,
-                        email=email, passwd=passwd, keyword_list=keyword_list)
-        self.logger.debug(f'Notification init: {attrs}')
 
     def run(self):
         try:
             toast_setup()
-            if self.setup():
-                self.logger.info('알림 시작')
-                self.done.emit(True)
-                result = True
-                while self.flag:
-                    if self.check_event():
-                        result = self.new_article_action()
-                    elif not result:
-                        self.logger.info('실패한 이벤트 처리 재시도')
-                        result = self.new_article_action()
-                    time.sleep(3)
-            else:
+            if not self.setup() or not self.flag:
                 return
-        except Exception as e:
-            self.logger.critical('알 수 없는 오류로 스레드가 종료되었습니다.', exc_info=e)
-            self.error.emit('알 수 없는 오류로 스레드가 종료되었습니다.')
-        else:
-            self.logger.info('알림 중지')
-            self.done.emit(False)
+            self.done.emit(True)
+            last_read = time.monotonic()
+            retry = False
+            while self.flag:
+                changed = self.browser.changed()
+                if retry or changed or time.monotonic() - last_read >= 30:
+                    retry = not self.new_article_action()
+                    last_read = time.monotonic()
+                for _ in range(30):
+                    if not self.flag:
+                        break
+                    time.sleep(.1)
+        except BrowserClosed:
+            self.logger.info('Chrome 창이 닫혔습니다.')
+        except ChannelError as exc:
+            if self.flag:
+                self.error.emit(str(exc))
+        except Exception:
+            self.logger.exception('알림 실행 오류')
+            if self.flag:
+                self.error.emit('알리미 실행 중 오류가 발생했습니다. Notification.log를 확인해주세요.')
+        finally:
+            if self.browser:
+                self.browser.close()
 
     def setup(self):
         # 채널 주소에서 채널 ID를 파싱하는 정규표현식 매칭
@@ -431,11 +248,10 @@ class Notification(QThread):
             self.error.emit('채널 주소가 잘못되었습니다.')
             return False
 
-        html = get_html(self.url, self.session, self.bot_account)
-        if not isinstance(html, str):
-            self.logger.critical('웹 페이지를 불러오지 못했습니다.', exc_info=html)
-            self.error.emit('웹 페이지를 불러오지 못했습니다.')
-            return False
+        self.url = 'https://arca.live' + self.url_parser.group('location')
+        self.browser = ChannelBrowser(self.url, lambda: self.flag)
+        self.browser.open(self.guest)
+        html = self.browser.wait_channel(self.guest)
         soup = BeautifulSoup(html, 'html.parser')
 
         # 받아온 html에서 게시글 주소만 파싱
@@ -446,8 +262,6 @@ class Notification(QThread):
             self.error.emit('웹 페이지 파싱에 실패했습니다.')
             return False
 
-        # 채널 주소에서 origin을 제외한 location 추출
-        location = self.url_parser.group('location')
         # 체널 주소에서 채널 ID만 추출
         self.channel_id = self.url_parser.group('channel_id')
         # 게시글 주소에서 글 번호만 추출하는 정규표현식 정의
@@ -469,18 +283,11 @@ class Notification(QThread):
 
         self.last_check = self.recent
         self.logger.info(f'최신 글 번호 추출 성공: {self.recent}')
-        self.event_listener = WebSocketEventListener(location)
-        self.event_listener.send_event.connect(self.receive_event)
-        self.finished.connect(self.event_listener.stop)
-        self.event_listener.start()
         return True
 
     def new_article_action(self):
         self.logger.info(f'새글 파싱 시도')
-        html = get_html(self.url, self.session, self.bot_account)
-        if not isinstance(html, str):
-            self.logger.error('웹 페이지를 불러오지 못했습니다.', exc_info=html)
-            return False
+        html = self.browser.read()
         soup = BeautifulSoup(html, 'html.parser')
 
         # 게시글 주소
@@ -546,7 +353,9 @@ class Notification(QThread):
 
     def notification_action(self, title_f, author, post_id):
         full_link = f'https://arca.live/b/{self.channel_id}/{post_id}'
-        if self.use_desktop:
+        if self.use_desktop and zroya is None:
+            self.tray_message.emit(title_f, author, full_link)
+        elif self.use_desktop:
             e = show_toast(title_f, author, full_link)
             if e is None:
                 self.logger.info(f'윈도우 알림 생성 성공')
@@ -560,26 +369,26 @@ class Notification(QThread):
                 self.logger.info(f'이메일 알림 전송 성공')
             else:
                 self.logger.error('이메일 알림 전송에 실패했습니다.', exc_info=e)
-
-    def check_event(self):
-        event_flag = self.event_flag
-        self.event_flag = False
-        return event_flag
-
-    def receive_event(self):
-        self.event_flag = True
-
     def stop(self):
         self.flag = False
 
 class MyApp(QWidget):
 
-    stop = pyqtSignal()
+
 
     def __init__(self):
         super().__init__()
         self.initUI()
         self.thread = None
+        self.tray = None
+
+    def show_tray_message(self, title, author, link):
+        if self.tray is None:
+            self.tray = QSystemTrayIcon(self.windowIcon(), self)
+            self.tray.messageClicked.connect(lambda: webbrowser.open_new(self.tray_link))
+            self.tray.show()
+        self.tray_link = link
+        self.tray.showMessage(title, author, QSystemTrayIcon.Information)
 
     def get_main_UI(self):
         widget = QWidget(self)
@@ -668,12 +477,7 @@ class MyApp(QWidget):
         self.nt_group.addButton(self.nt_mobileRB)
         self.nt_group.addButton(self.nt_bothRB)
 
-        self.arcaidLb = QLabel('아이디')
-        self.arcapasswdLb = QLabel('비밀번호')
-
-        self.arcaidLE = QLineEdit('', self)
-        self.arcapasswdLE = QLineEdit('', self)
-        self.arcapasswdLE.setEchoMode(QLineEdit.Password)
+        self.guestCB = QCheckBox('로그인 없이 시작 (공개 채널)', self)
 
         self.emailLb = QLabel('이메일')
         self.passwdLb = QLabel('비밀번호')
@@ -707,10 +511,8 @@ class MyApp(QWidget):
         grid.addWidget(self.nt_desktopRB, 1, 1)
         grid.addWidget(self.nt_mobileRB, 1, 2)
         grid.addWidget(self.nt_bothRB, 1, 3)
-        grid.addWidget(self.arcaidLb, 2, 0)
-        grid.addWidget(self.arcaidLE, 2, 1, 1, 1)
-        grid.addWidget(self.arcapasswdLb, 3, 0)
-        grid.addWidget(self.arcapasswdLE, 3, 1, 1, 1)
+        grid.addWidget(self.guestCB, 2, 0, 1, 2)
+        grid.addWidget(QLabel('인증은 Chrome에서 직접 진행합니다.'), 3, 0, 1, 2)
         grid.addWidget(self.emailLb, 2, 2)
         grid.addWidget(self.emailLE, 2, 3, 1, 2)
         grid.addWidget(self.passwdLb, 3, 2)
@@ -760,8 +562,7 @@ class MyApp(QWidget):
         current_config['notify_type'] = {'Desktop': use_desktop, 'Mobile': use_mobile}
         current_config['email'] = self.emailLE.text()
         current_config['passwd'] = self.passwdLE.text()
-        current_config['arcaid'] = self.arcaidLE.text()
-        current_config['arcapasswd'] = self.arcapasswdLE.text()
+        current_config['guest'] = self.guestCB.isChecked()
         return current_config
 
     def set_config(self, init_config):
@@ -791,8 +592,7 @@ class MyApp(QWidget):
             self.nt_desktopRB.setChecked(True)
         self.emailLE.setText(init_config['email'])
         self.passwdLE.setText(init_config['passwd'])
-        self.arcaidLE.setText(init_config['arcaid'])
-        self.arcapasswdLE.setText(init_config['arcapasswd'])
+        self.guestCB.setChecked(init_config.get('guest', False))
 
     def center(self):
         qr = self.frameGeometry()
@@ -802,44 +602,46 @@ class MyApp(QWidget):
 
     def error(self, e):
         QMessageBox.warning(self, "오류", str(e))
-        self.startBtn.setText('시작')
 
     def done(self, flag):
-        if flag:
-            QMessageBox.information(self, "실행", "알림이 시작 되었습니다.")
+        if flag and self.thread.flag:
             self.startBtn.setText('중지')
-        else:
-            QMessageBox.information(self, "중지", "알림이 중지 되었습니다.")
-            self.startBtn.setText('시작')
 
-    # 시작/중지 버튼
+    def reset_start(self):
+        self.startBtn.setText('시작')
+        self.startBtn.setEnabled(True)
+
+    def closeEvent(self, event):
+        if self.thread and self.thread.isRunning():
+            event.ignore()
+            self.thread.finished.connect(self.close)
+            self.thread.stop()
+        else:
+            event.accept()
+
     def startNotification(self):
-        if self.startBtn.text() == '중지':
-            self.stop.emit()
+        if self.thread and self.thread.isRunning():
+            self.startBtn.setEnabled(False)
+            self.thread.stop()
+
         elif self.thread is None or self.thread.isFinished():
             channel_url = self.urlLE.text()
             use_desktop = self.nt_desktopRB.isChecked() or self.nt_bothRB.isChecked()
             use_mobile = self.nt_mobileRB.isChecked() or self.nt_bothRB.isChecked()
             email, passwd = self.emailLE.text(), self.passwdLE.text()
-            session = get_session.create_new() # 세션 초기화
-            bot_account = {
-                "ID": self.arcaidLE.text(),
-                "PW": self.arcapasswdLE.text()
-            }
             
             if self.k_onRB.isChecked():
                 keyword_list = [self.keywordLW.item(i).text() for i in range(self.keywordLW.count())]
             else:
                 keyword_list = None
             
-            login=Login(session, bot_account)
-            if not login:
-                QMessageBox.warning(self, "로그인 실패", "로그인에 실패했습니다.\n비로그인상태에서는 성인전용 게시판의 알림이 오지 않습니다.\n\n팁)봇 감지에 걸렸을수도 있습니다. 다른 브라우저 창에서 캡챠를 해결해보세요.")
-            
-            self.thread = Notification(channel_url, use_desktop, use_mobile, email, passwd, keyword_list, session, bot_account, parent=self)
+            self.startBtn.setText('Chrome 창 유지 · 준비 취소')
+            self.thread = Notification(channel_url, use_desktop, use_mobile, email, passwd, keyword_list,
+                                       self.guestCB.isChecked(), parent=self)
+            self.thread.finished.connect(self.reset_start)
+            self.thread.tray_message.connect(self.show_tray_message)
             self.thread.error.connect(self.error)
             self.thread.done.connect(self.done)
-            self.stop.connect(self.thread.stop)
             self.thread.start()
 
     def updateKeywordGroupState(self):
