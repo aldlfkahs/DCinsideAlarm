@@ -1,7 +1,9 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from arca_browser import ChannelBrowser, BrowserClosed, ChannelError
+from arca_browser import ChannelBrowser, BrowserClosed, ChannelError, browser_path
 from main import Notification
 
 URL = 'https://arca.live/b/test'
@@ -10,6 +12,48 @@ LIST = '<div class="list-table"><a class="vrow" href="/b/test/21"></a></div>'
 
 def state(url, listing=None, login=False):
     return dict(url=url, ready=True, challenge=False, list=listing, login=login)
+
+
+@patch('arca_browser.default_browser')
+class BrowserPathTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        env = patch.dict('os.environ', {
+            'ProgramW6432': str(self.root / 'x64'),
+            'ProgramFiles': str(self.root / 'x86')
+        }, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def install(self, relative):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return path
+
+    def test_custom_default_before_edge(self, default):
+        self.install('x86/Microsoft/Edge/Application/msedge.exe')
+        default.return_value = self.install('custom path/BRAVE.EXE')
+        self.assertEqual(browser_path(), str(default.return_value))
+
+    def test_wow64(self, default):
+        default.return_value = None
+        chrome = self.install('x64/Google/Chrome/Application/chrome.exe')
+        self.assertEqual(browser_path(), str(chrome))
+
+    def test_incompatible_or_missing_default(self, default):
+        edge = self.install('x86/Microsoft/Edge/Application/msedge.exe')
+        for path in (self.install('firefox.exe'), self.root / 'missing/chrome.exe'):
+            default.return_value = path
+            self.assertEqual(browser_path(), str(edge))
+
+    @patch('arca_browser.shutil.which', return_value=None)
+    def test_no_browser(self, which, default):
+        default.return_value = None
+        with self.assertRaises(ChannelError):
+            browser_path()
 
 
 class LoginTests(unittest.TestCase):

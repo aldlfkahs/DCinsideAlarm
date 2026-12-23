@@ -54,7 +54,7 @@ import smtplib
 import cerberus
 from email.message import EmailMessage
 
-version = '1.11.0'
+version = '1.11.1'
 
 class get_default_logger(object):
     def __new__(cls):
@@ -227,7 +227,7 @@ class Notification(QThread):
                         break
                     time.sleep(.1)
         except BrowserClosed:
-            self.logger.info('Chrome 창이 닫혔습니다.')
+            self.logger.info('브라우저 창이 닫혔습니다.')
         except ChannelError as exc:
             if self.flag:
                 self.error.emit(str(exc))
@@ -512,7 +512,7 @@ class MyApp(QWidget):
         grid.addWidget(self.nt_mobileRB, 1, 2)
         grid.addWidget(self.nt_bothRB, 1, 3)
         grid.addWidget(self.guestCB, 2, 0, 1, 2)
-        grid.addWidget(QLabel('인증은 Chrome에서 직접 진행합니다.'), 3, 0, 1, 2)
+        grid.addWidget(QLabel('인증은 브라우저에서 직접 진행합니다.'), 3, 0, 1, 2)
         grid.addWidget(self.emailLb, 2, 2)
         grid.addWidget(self.emailLE, 2, 3, 1, 2)
         grid.addWidget(self.passwdLb, 3, 2)
@@ -635,7 +635,7 @@ class MyApp(QWidget):
             else:
                 keyword_list = None
             
-            self.startBtn.setText('Chrome 창 유지 · 준비 취소')
+            self.startBtn.setText('브라우저 창 유지 · 준비 취소')
             self.thread = Notification(channel_url, use_desktop, use_mobile, email, passwd, keyword_list,
                                        self.guestCB.isChecked(), parent=self)
             self.thread.finished.connect(self.reset_start)

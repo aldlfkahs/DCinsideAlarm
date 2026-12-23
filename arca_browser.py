@@ -1,4 +1,5 @@
-"""Read Arca pages in a separate, interactive Chrome session."""
+"""Read Arca pages in a separate, interactive Chromium browser session."""
+import ctypes
 import json
 import logging
 import os
@@ -21,15 +22,52 @@ class ChannelError(Exception):
     pass
 
 
-def chrome_path():
-    for key in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA'):
-        path = Path(os.environ.get(key, '')) / 'Google/Chrome/Application/chrome.exe'
-        if path.is_absolute() and path.is_file():
-            return str(path)
-    path = shutil.which('google-chrome')
-    if not path:
-        raise ChannelError('Google Chrome을 찾지 못했습니다. 설치 경로를 확인해주세요.')
-    return path
+# Only launch browsers that accept a separate profile and expose a DevTools port.
+BROWSERS = {
+    'msedge.exe': 'Microsoft/Edge/Application',
+    'chrome.exe': 'Google/Chrome/Application',
+    'whale.exe': 'Naver/Naver Whale/Application',
+    'brave.exe': 'BraveSoftware/Brave-Browser/Application',
+    'vivaldi.exe': 'Vivaldi/Application',
+}
+
+
+def default_browser():
+    if os.name != 'nt':
+        return None
+    # Ask the shell for the HTTPS executable, without parsing a registry command.
+    buf = ctypes.create_unicode_buffer(32768)
+    size = ctypes.c_uint(len(buf))
+    try:
+        result = ctypes.windll.shlwapi.AssocQueryStringW(
+            0x1000, 2, 'https', 'open', buf, ctypes.byref(size))
+    except OSError:
+        return None
+    if result == 0:
+        return Path(buf.value)
+    return None
+
+
+def browser_path():
+    default = default_browser()
+    if (default and default.name.lower() in BROWSERS
+            and default.is_absolute() and default.is_file()):
+        return str(default)
+
+    # ProgramFiles points to Program Files (x86) under WOW64.
+    for name, folder in BROWSERS.items():
+        for key in ('ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
+            root = os.environ.get(key)
+            if root:
+                path = Path(root) / folder / name
+                if path.is_absolute() and path.is_file():
+                    return str(path)
+    if os.name != 'nt':
+        for name in ('google-chrome', 'chromium', 'microsoft-edge'):
+            path = shutil.which(name)
+            if path:
+                return path
+    raise ChannelError('호환 브라우저를 찾지 못했습니다. Edge, Chrome, 웨일, Brave 또는 Vivaldi 설치를 확인해주세요.')
 
 
 class ChannelBrowser:
@@ -41,7 +79,7 @@ class ChannelBrowser:
 
     def open(self, guest=False):
         self.guest = guest
-        executable = chrome_path()
+        executable = browser_path()
         self.profile = Path(tempfile.mkdtemp(prefix='ArcaAlarm-'))
         start = self.url if guest else 'https://arca.live/u/login'
         self.process = subprocess.Popen([
@@ -63,7 +101,7 @@ class ChannelBrowser:
             except (OSError, ValueError, IndexError):
                 pass
             time.sleep(.2)
-        raise ChannelError('알리미 전용 Chrome 탭에 연결하지 못했습니다.')
+        raise ChannelError('알리미 전용 브라우저 탭에 연결하지 못했습니다.')
 
     def check_open(self):
         if not self.running() or self.process.poll() is not None:
@@ -82,10 +120,10 @@ class ChannelBrowser:
                     raise BrowserClosed
                 if reply.get('id') == self.sequence:
                     if 'error' in reply:
-                        raise ChannelError('Chrome 페이지가 변경되었습니다. 다시 시작해주세요.')
+                        raise ChannelError('브라우저 페이지가 변경되었습니다. 다시 시작해주세요.')
                     return reply['result']
         except websocket.WebSocketTimeoutException as exc:
-            raise ChannelError('Chrome 응답 시간이 초과되었습니다.') from exc
+            raise ChannelError('브라우저 응답 시간이 초과되었습니다.') from exc
         except (OSError, websocket.WebSocketConnectionClosedException) as exc:
             raise BrowserClosed from exc
 
@@ -93,7 +131,7 @@ class ChannelBrowser:
         result = self.command('Runtime.evaluate', expression=expression,
                               returnByValue=True, awaitPromise=True)
         if 'exceptionDetails' in result:
-            raise ChannelError('Chrome에서 채널을 조회하지 못했습니다. 연결 상태를 확인해주세요.')
+            raise ChannelError('브라우저에서 채널을 조회하지 못했습니다. 연결 상태를 확인해주세요.')
         return result['result'].get('value')
 
     def wait_channel(self, guest=False):
@@ -182,4 +220,4 @@ class ChannelBrowser:
             try:
                 shutil.rmtree(self.profile)
             except OSError:
-                logging.getLogger('Notification').warning('Chrome 임시 프로필을 삭제하지 못했습니다.')
+                logging.getLogger('Notification').warning('브라우저 임시 프로필을 삭제하지 못했습니다.')
