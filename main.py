@@ -36,7 +36,6 @@ from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 import requests
-import time
 import logging
 import threading
 import webbrowser
@@ -50,8 +49,9 @@ import yaml
 import smtplib
 import cerberus
 from email.message import EmailMessage
+from gallery_browser import BrowserGallery, GalleryError
 
-version = '1.8.1'
+version = '1.8.2'
 
 class get_default_logger(object):
     def __new__(cls):
@@ -119,10 +119,10 @@ def get_html(url):
     except requests.exceptions.RequestException as e:
         return e
     else:
-        if resp.status_code == 200:
+        if resp.status_code == 200 and resp.headers.get('cf-mitigated') != 'challenge':
             return resp.text
         else:
-            return requests.exceptions.HTTPError(f'Status Code: {resp.status_code}')
+            return requests.exceptions.HTTPError(f'Status Code: {resp.status_code}', response=resp)
 
 def resource_path(relative_path):
     try:
@@ -210,38 +210,57 @@ class Notification(QThread):
 
     error = pyqtSignal(str)
     done = pyqtSignal(bool)
+    browser_required = pyqtSignal()
 
     def __init__(self, url, use_desktop, use_mobile, email, passwd, keyword_list, parent=None):
         super().__init__(parent)
-        self.url = url
+        self.url = re.sub(r'^http://', 'https://', url)
         self.use_desktop = use_desktop
         self.use_mobile = use_mobile
         self.email = email
         self.passwd = passwd
         self.keyword_list = keyword_list
         self.logger = get_default_logger()
-        self.flag = True
+        self.stopped = threading.Event()
+        self.browser = None
         attrs = dict(url=url, use_desktop=use_desktop, use_mobile=use_mobile,
-                        email=email, passwd=passwd, keyword_list=keyword_list)
+                        email=email, keyword_list=keyword_list)
         self.logger.debug(f'Notification init: {attrs}')
 
     def run(self):
         try:
             toast_setup()
-            if self.setup():
+            if self.setup() and not self.stopped.is_set():
                 self.logger.info('알림 시작')
                 self.done.emit(True)
-                while self.flag:
-                    result = self.new_article_action()
-                    time.sleep(3)
-            else:
-                return
+                while not self.stopped.wait(15 if self.browser else 3):
+                    self.new_article_action()
+                self.logger.info('알림 중지')
+                self.done.emit(False)
+        except GalleryError as e:
+            if not self.stopped.is_set():
+                self.logger.error(str(e), exc_info=True)
+                self.error.emit(str(e))
         except Exception as e:
             self.logger.critical('알 수 없는 오류로 스레드가 종료되었습니다.', exc_info=e)
             self.error.emit('알 수 없는 오류로 스레드가 종료되었습니다.')
-        else:
-            self.logger.info('알림 중지')
-            self.done.emit(False)
+        finally:
+            if self.browser:
+                self.browser.close()
+
+    def fetch_gallery(self):
+        if self.browser is None:
+            html = get_html(self.url)
+            if not isinstance(html, requests.exceptions.HTTPError):
+                return html
+            response = html.response
+            if response.status_code != 403 and response.headers.get('cf-mitigated') != 'challenge':
+                return html
+            self.logger.info('HTTP %s, cf-mitigated=%s. 기본 브라우저로 갤러리를 확인합니다.',
+                             response.status_code, response.headers.get('cf-mitigated'))
+            self.browser = BrowserGallery(self.url, self.stopped)
+            self.browser_required.emit()
+        return self.browser.read()
 
     def setup(self):
         # 갤러리 주소에서 갤러리 ID를 파싱하는 정규표현식 매칭
@@ -252,7 +271,7 @@ class Notification(QThread):
             self.error.emit('갤러리 주소가 잘못되었습니다.')
             return False
 
-        html = get_html(self.url)
+        html = self.fetch_gallery()
         if not isinstance(html, str):
             self.logger.critical('웹 페이지를 불러오지 못했습니다.', exc_info=html)
             self.error.emit('웹 페이지를 불러오지 못했습니다.')
@@ -287,7 +306,7 @@ class Notification(QThread):
         return True
 
     def new_article_action(self):
-        html = get_html(self.url)
+        html = self.fetch_gallery()
         if not isinstance(html, str):
             self.logger.error('웹 페이지를 불러오지 못했습니다.', exc_info=html)
             return False
@@ -303,7 +322,7 @@ class Notification(QThread):
 
         # 새로 가져온 리스트의 글 번호들을 비교
         for n in reversed(new_post):
-            if not self.flag:
+            if self.stopped.is_set():
                 break
             # 글 번호 추출
             gall_num = n.find('td', class_='gall_num').text.strip()
@@ -376,7 +395,7 @@ class Notification(QThread):
                 self.logger.error('이메일 알림 전송에 실패했습니다.', exc_info=e)
 
     def stop(self):
-        self.flag = False
+        self.stopped.set()
 
 class MyApp(QWidget):
 
@@ -401,6 +420,8 @@ class MyApp(QWidget):
         self.startBtn = QPushButton('시작', self)
         self.startBtn.clicked.connect(self.startNotification)
         self.startBtn.clicked.connect(self.updateKeywordGroupState)
+        self.browserHint = QLabel('브라우저 창을 열어 두세요. 확인 화면이 뜨면 완료해 주세요.')
+        self.browserHint.hide()
 
         # 키워드 온/오프 버튼
         self.keywordLb = QLabel('키워드')
@@ -438,6 +459,7 @@ class MyApp(QWidget):
         grid.addWidget(self.m_versionLb, 0, 6)
         grid.addWidget(self.urlLE, 1, 0, 1, 7)
         grid.addWidget(self.startBtn, 2, 0, 1, 7)
+        grid.addWidget(self.browserHint, 8, 0, 1, 7)
         grid.addWidget(self.keywordLb, 3, 0)
         grid.addWidget(self.k_onRB, 3, 1)
         grid.addWidget(self.k_offRB, 3, 2)
@@ -594,6 +616,21 @@ class MyApp(QWidget):
         QMessageBox.warning(self, "오류", str(e))
         self.startBtn.setText('시작')
 
+    def show_browser_hint(self):
+        self.browserHint.show()
+        self.setFixedSize(self.sizeHint())
+
+    def notification_finished(self):
+        self.browserHint.hide()
+        self.setFixedSize(self.sizeHint())
+        self.startBtn.setText('시작')
+
+    def closeEvent(self, event):
+        if self.thread and self.thread.isRunning():
+            self.thread.stop()
+            self.thread.wait()
+        super().closeEvent(event)
+
     def done(self, flag):
         if flag:
             QMessageBox.information(self, "실행", "알림이 시작 되었습니다.")
@@ -607,7 +644,7 @@ class MyApp(QWidget):
         if self.startBtn.text() == '중지':
             self.stop.emit()
         elif self.thread is None or self.thread.isFinished():
-            gallery_url = self.urlLE.text()
+            gallery_url = self.urlLE.text().strip()
             use_desktop = self.nt_desktopRB.isChecked() or self.nt_bothRB.isChecked()
             use_mobile = self.nt_mobileRB.isChecked() or self.nt_bothRB.isChecked()
             email, passwd = self.emailLE.text(), self.passwdLE.text()
@@ -618,7 +655,10 @@ class MyApp(QWidget):
             self.thread = Notification(gallery_url, use_desktop, use_mobile, email, passwd, keyword_list, parent=self)
             self.thread.error.connect(self.error)
             self.thread.done.connect(self.done)
+            self.thread.browser_required.connect(self.show_browser_hint)
+            self.thread.finished.connect(self.notification_finished)
             self.stop.connect(self.thread.stop)
+            self.startBtn.setText('중지')
             self.thread.start()
 
     def updateKeywordGroupState(self):
