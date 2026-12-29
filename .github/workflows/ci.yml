@@ -1,93 +1,85 @@
 name: Build and Release DCinsideAlarm
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - '*'
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      release_name: ${{ steps.package.outputs.release_name }}
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v3
+      uses: actions/checkout@v7
 
-    - name: Set up Miniconda
-      uses: conda-incubator/setup-miniconda@v2
+    - name: Set up 32-bit Python
+      uses: actions/setup-python@v7
       with:
-        auto-update-conda: true
-        activate-environment: py38
-        python-version: 3.8.8
+        python-version: '3.8.10'
+        architecture: x86
 
     - name: Install dependencies
       run: |
-        conda config --env --set subdir win-32
-        conda create -p ./py38 python=3.8.8 pip=21.0.1 -y
-        conda activate ./py38
-        set CONDA_SUBDIR=win-32
-        pip install -r requirements.txt
+        python -m pip install "pip<25" "setuptools<70" wheel
+        python -m pip install --no-build-isolation -r requirements.txt
+        python -c "import main, zroya"
 
     - name: Build executable
+      id: package
       run: |
-        conda activate ./py38
         $buildInfo = Get-Content -Path "buildinfo.txt"
-        
+
         if ($buildInfo -like "*dc*") {
-          pyinstaller --windowed --onefile --clean --icon="icon.ico" --add-data="icon.png;." --add-data="image.ico;." --name="DCinsideAlaram-$buildInfo.exe" main.py
+          $appName = "DCinsideAlarm"
         }
         elseif ($buildInfo -like "*arcalive*") {
-          pyinstaller --windowed --onefile --clean --icon="icon.ico" --add-data="icon.png;." --add-data="image.ico;." --name="ArcaliveAlarm-$buildInfo.exe" main.py
+          $appName = "ArcaliveAlarm"
         }
         else {
-          Write-Error "buildinfo.txt does not contain a valid identifier."
+          throw "buildinfo.txt does not contain a valid identifier."
         }
+        python -m PyInstaller --windowed --onefile --clean --icon="icon.ico" --add-data="icon.png;." --add-data="image.ico;." --name="$appName-$buildInfo" main.py
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Copy-Item -LiteralPath "사용전 필독사항.txt" -Destination dist/
+        Copy-Item -Path README.md,buildinfo.txt -Destination dist/
+        "release_name=$appName $env:GITHUB_REF_NAME" >> $env:GITHUB_OUTPUT
       shell: pwsh
 
     - name: Upload artifact
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v7
       with:
         name: 알리미
-        path: |
-          dist/*.exe
-          README.md
-          buildinfo.txt
+        path: dist/
+        if-no-files-found: error
 
   release:
+    if: github.ref_type == 'tag' && github.event_name == 'push'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
     - name: Download built artifact
-      uses: actions/download-artifact@v3
+      uses: actions/download-artifact@v8
       with:
         name: 알리미
-
-    - name: Extract tag name and determine release title
-      id: extract_tag
-      run: |
-        $buildInfo = Get-Content -Path "buildinfo.txt"
-        $tagName = $env:GITHUB_REF -replace 'refs/tags/', ''
-
-        if ($buildInfo -like "*dc*") {
-          echo "RELEASE_NAME=DCinsideAlaram $tagName" >> $GITHUB_ENV
-        }
-        elseif ($buildInfo -like "*arcalive*") {
-          echo "RELEASE_NAME=ArcaliveAlarm $tagName" >> $GITHUB_ENV
-        }
-        else {
-          Write-Error "buildinfo.txt does not contain a valid identifier."
-        }
-      shell: pwsh
+        path: dist
 
     - name: Create GitHub Release
       uses: ncipollo/release-action@v1
       with:
-        artifacts: |
-          dist/*.exe
-          README.md
+        artifacts: "dist/*.exe,dist/README.md,dist/사용전 필독사항.txt"
+        artifactErrorsFailBuild: true
         token: ${{ secrets.GITHUB_TOKEN }}
         tag: ${{ github.ref_name }}
-        name: ${{ env.RELEASE_NAME }}
-        body: ${{ env.RELEASE_NAME }}
+        name: ${{ needs.build.outputs.release_name }}
+        body: ${{ needs.build.outputs.release_name }}
         draft: false
         prerelease: false
