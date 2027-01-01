@@ -1,7 +1,9 @@
 import ctypes
 import json
+import logging
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -23,6 +25,19 @@ def default_browser():
     if result != 0 or not Path(executable.value).is_file():
         raise GalleryError('Windows 설정에서 기본 브라우저를 지정한 후 다시 시작해 주세요.')
     return Path(executable.value)
+
+
+def start_browser(args):
+    # A PyInstaller child would otherwise inherit the bundle's DLL search path.
+    if not getattr(sys, 'frozen', False):
+        return subprocess.Popen(args)
+    kernel = ctypes.windll.kernel32
+    if not kernel.SetDllDirectoryW(None):
+        raise ctypes.WinError()
+    try:
+        return subprocess.Popen(args)
+    finally:
+        kernel.SetDllDirectoryW(sys._MEIPASS)
 
 
 class BrowserGallery:
@@ -49,15 +64,23 @@ class BrowserGallery:
             options = ['--user-data-dir=' + self.profile.name, '--no-first-run',
                        '--no-default-browser-check', '--app=' + self.url]
             port_file = Path(self.profile.name) / 'DevToolsActivePort'
-        self.process = subprocess.Popen([str(browser), '--remote-debugging-port=0'] + options)
+        logger = logging.getLogger('Notification')
+        logger.info('알리미 전용 창 실행: %s', browser.name)
+        try:
+            self.process = start_browser([str(browser), '--remote-debugging-port=0'] + options)
+        except OSError as exc:
+            raise GalleryError(f'{browser.name} 실행에 실패했습니다. Windows 오류: {exc.winerror}') from exc
+        stage = '브라우저 연결 정보 대기'
         deadline = time.monotonic() + 10
         with requests.Session() as local:
             local.trust_env = False
             while time.monotonic() < deadline and not self.stopped.wait(0.2):
-                if self.process.poll() is not None:
+                exit_code = self.process.poll()
+                if exit_code is not None and exit_code != 0:
                     break
                 if not port_file.exists():
                     continue
+                stage = '브라우저 연결'
                 if firefox:
                     port = json.loads(port_file.read_text())['ws_port']
                     self.socket = websocket.create_connection(
@@ -68,13 +91,21 @@ class BrowserGallery:
                     return
                 port = int(port_file.read_text().splitlines()[0])
                 pages = local.get(f'http://127.0.0.1:{port}/json/list', timeout=2).json()
+                stage = '갤러리 탭 확인'
                 for page in pages:
                     if page['type'] == 'page' and page['url'].startswith('https://gall.dcinside.com/'):
                         self.socket = websocket.create_connection(
                             page['webSocketDebuggerUrl'], suppress_origin=True, timeout=3)
                         self.command('Page.enable')
                         return
-        raise GalleryError('기본 브라우저에서 알리미 전용 창을 열지 못했습니다. Chromium 기반 브라우저 또는 Firefox를 기본 브라우저로 설정해 주세요.')
+        if self.stopped.is_set():
+            raise GalleryError('알림을 중지했습니다.')
+        exit_code = self.process.poll()
+        if exit_code is not None:
+            raise GalleryError(
+                f'{browser.name} 실행 프로세스가 종료되었습니다. '
+                f'단계: {stage}, 종료 코드: 0x{exit_code:08X}')
+        raise GalleryError(f'{browser.name} 전용 창 연결 시간이 초과되었습니다. 단계: {stage}')
 
     def command(self, method, **params):
         self.command_id += 1
