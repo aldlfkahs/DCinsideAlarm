@@ -51,7 +51,7 @@ import cerberus
 from email.message import EmailMessage
 from gallery_browser import BrowserGallery, GalleryError
 
-version = '1.8.2'
+version = '1.8.3'
 
 class get_default_logger(object):
     def __new__(cls):
